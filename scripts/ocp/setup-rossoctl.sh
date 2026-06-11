@@ -25,6 +25,8 @@
 #   ./scripts/ocp/setup-rossoctl.sh --skip-mcp-gateway           # Skip MCP Gateway (ignored when --with-kuadrant is set, since Kuadrant requires it)
 #   ./scripts/ocp/setup-rossoctl.sh --skip-mlflow                # Disable Rossoctl-Operator <-> MLflow integration
 #   ./scripts/ocp/setup-rossoctl.sh --otel-operator-managed      # Let the operator handle OTel collector config
+#   ./scripts/ocp/setup-rossoctl.sh --skip-cert-manager          # Skip cert-manager install (already installed separately)
+#   ./scripts/ocp/setup-rossoctl.sh --skip-rhoai-operator        # Skip RHOAI operator install (already installed separately)
 #   ./scripts/ocp/setup-rossoctl.sh --operator-repo ~/operator  # Use local operator chart
 #   ./scripts/ocp/setup-rossoctl.sh --operator-image quay.io/user/operator:dev  # Custom operator image
 #   ./scripts/ocp/setup-rossoctl.sh --operator-repo ~/operator --operator-image quay.io/user/op:dev  # Both
@@ -54,6 +56,8 @@ SKIP_OVN_PATCH=false
 SKIP_MCP_GATEWAY=true
 SKIP_UI=false
 SKIP_MLFLOW=false
+SKIP_CERT_MANAGER=false
+SKIP_RHOAI_OPERATOR=false
 SHOW_SECRETS=false
 MCP_GATEWAY_VERSION="0.6.0"
 OPERATOR_REPO=""
@@ -93,6 +97,8 @@ while [[ $# -gt 0 ]]; do
     --skip-ui)            SKIP_UI=true; shift ;;
     --skip-mlflow)        SKIP_MLFLOW=true; shift ;;
     --otel-operator-managed) OTEL_OPERATOR_MANAGED=true; shift ;;
+    --skip-cert-manager)  SKIP_CERT_MANAGER=true; shift ;;
+    --skip-rhoai-operator) SKIP_RHOAI_OPERATOR=true; shift ;;
     --show-secrets)       SHOW_SECRETS=true; shift ;;
     --operator-repo)      OPERATOR_REPO="$2"; shift 2 ;;
     --operator-image)     OPERATOR_IMAGE="$2"; shift 2 ;;
@@ -116,6 +122,8 @@ while [[ $# -gt 0 ]]; do
       echo "  --skip-ui                 Skip Rossoctl UI and backend installation"
       echo "  --skip-mlflow             Skip MLflow integration (OTel traces + operator auto-config)"
       echo "  --otel-operator-managed   Let the rossoctl-operator handle OTel collector config (skip Helm OTel wiring)"
+      echo "  --skip-cert-manager       Skip cert-manager install (use when already installed separately)"
+      echo "  --skip-rhoai-operator     Skip RHOAI operator install (use when already installed separately)"
       echo "  --show-secrets            Print Keycloak admin credentials to stdout (omitted by default for CI safety)"
       echo "  --with-kiali              Enable Kiali + Prometheus (user workload monitoring)"
       echo "  --with-builds             Enable Tekton + OpenShift Builds (Shipwright)"
@@ -511,8 +519,11 @@ _wait_rossoctl_deps_ready() {
   if $DRY_RUN; then return; fi
 
   # Parallel chains for cert-manager and Istio
-  _wait_deployment_ready cert-manager-webhook cert-manager cert-manager &
-  local pid_cm=$!
+  local pid_cm=""
+  if ! $SKIP_CERT_MANAGER; then
+    _wait_deployment_ready cert-manager-webhook cert-manager cert-manager &
+    pid_cm=$!
+  fi
   _wait_deployment_ready istiod istio-system Istio &
   local pid_istio=$!
 
@@ -522,7 +533,9 @@ _wait_rossoctl_deps_ready() {
   _wait_deployment_ready rhbk-operator "$KC_NAMESPACE" "RHBK operator"
 
   # Collect parallel results
-  wait $pid_cm || log_warn "cert-manager readiness check failed"
+  if [ -n "$pid_cm" ]; then
+    wait $pid_cm || log_warn "cert-manager readiness check failed"
+  fi
   wait $pid_istio || log_warn "Istio readiness check failed"
 }
 
@@ -664,8 +677,9 @@ EOF
     -n rossoctl-system
     --set spire.trustDomain="${DOMAIN}"
     --set "keycloak.publicUrl=${ROSSOCTL_DEPS_KC_URL}"
+    --set "components.certManager.enabled=$(! $SKIP_CERT_MANAGER && echo true || echo false)"
     --set "components.kiali.enabled=${WITH_KIALI}"
-    --set components.rhoai.enabled=true
+    --set "components.rhoai.enabled=$(! $SKIP_RHOAI_OPERATOR && echo true || echo false)"
     --set components.mlflow.enabled=false
     --set "components.tekton.enabled=${WITH_BUILDS}"
     --set "components.shipwright.enabled=${WITH_BUILDS}"
@@ -889,7 +903,11 @@ EOF
 
   log_success "Shared trust prerequisites ready (operator handles cacerts + restarts)"
 }
-_ensure_rhoai_shared_trust_prerequisites
+if $SKIP_CERT_MANAGER || $SKIP_RHOAI_OPERATOR; then
+  log_info "Skipping RHOAI shared trust setup (cert-manager or RHOAI operator installed externally)"
+else
+  _ensure_rhoai_shared_trust_prerequisites
+fi
 
 # Reconcile: now that all CRDs are present (Istio, cert-manager) and Step 3b
 # resources are adopted for Helm, upgrade to render resources gated by
@@ -941,6 +959,11 @@ fi
 _deferred_mlflow() {
   if [ "$SKIP_MLFLOW" = true ]; then
     log_success "Skipping MLflow (--skip-mlflow)"
+    return 0
+  fi
+  if $SKIP_RHOAI_OPERATOR; then
+    log_success "Skipping MLflow provisioning (--skip-rhoai-operator)"
+    SKIP_MLFLOW=true
     return 0
   fi
   if $DRY_RUN; then
