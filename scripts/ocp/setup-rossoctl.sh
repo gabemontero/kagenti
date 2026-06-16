@@ -903,11 +903,7 @@ EOF
 
   log_success "Shared trust prerequisites ready (operator handles cacerts + restarts)"
 }
-if $SKIP_CERT_MANAGER || $SKIP_RHOAI_OPERATOR; then
-  log_info "Skipping RHOAI shared trust setup (cert-manager or RHOAI operator installed externally)"
-else
-  _ensure_rhoai_shared_trust_prerequisites
-fi
+_ensure_rhoai_shared_trust_prerequisites
 
 # Reconcile: now that all CRDs are present (Istio, cert-manager) and Step 3b
 # resources are adopted for Helm, upgrade to render resources gated by
