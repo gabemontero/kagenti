@@ -58,6 +58,7 @@ SKIP_UI=false
 SKIP_MLFLOW=false
 SKIP_CERT_MANAGER=false
 SKIP_RHOAI_OPERATOR=false
+POST_AGENT_SETUP=false
 SHOW_SECRETS=false
 MCP_GATEWAY_VERSION="0.6.0"
 OPERATOR_REPO=""
@@ -99,6 +100,7 @@ while [[ $# -gt 0 ]]; do
     --otel-operator-managed) OTEL_OPERATOR_MANAGED=true; shift ;;
     --skip-cert-manager)  SKIP_CERT_MANAGER=true; shift ;;
     --skip-rhoai-operator) SKIP_RHOAI_OPERATOR=true; shift ;;
+    --post-agent-setup)   POST_AGENT_SETUP=true; shift ;;
     --show-secrets)       SHOW_SECRETS=true; shift ;;
     --operator-repo)      OPERATOR_REPO="$2"; shift 2 ;;
     --operator-image)     OPERATOR_IMAGE="$2"; shift 2 ;;
@@ -124,6 +126,7 @@ while [[ $# -gt 0 ]]; do
       echo "  --otel-operator-managed   Let the rossoctl-operator handle OTel collector config (skip Helm OTel wiring)"
       echo "  --skip-cert-manager       Skip cert-manager install (use when already installed separately)"
       echo "  --skip-rhoai-operator     Skip RHOAI operator install (use when already installed separately)"
+      echo "  --post-agent-setup        Run only post-agent-deploy steps (AgentRuntime CRs + client-id secret patch)"
       echo "  --show-secrets            Print Keycloak admin credentials to stdout (omitted by default for CI safety)"
       echo "  --with-kiali              Enable Kiali + Prometheus (user workload monitoring)"
       echo "  --with-builds             Enable Tekton + OpenShift Builds (Shipwright)"
@@ -1343,9 +1346,165 @@ fi
 
 log_info "Keycloak: realm=$KC_REALM namespace=$KC_NAMESPACE"
 
-# Keycloak admin credentials are read at deploy time by the rossoctl-agent-oauth-secret-job
-# Job, which reads keycloak-initial-admin directly from the keycloak namespace.
-# No Helm value overrides are needed — the Job always uses the live secret.
+# ---------------------------------------------------------------------------
+# Post-agent-setup: early-exit path.
+# When --post-agent-setup is used we skip the full helm install and only run
+# the post-deploy fixups that require agents to already be deployed:
+#   1. Patch rossoctl-keycloak-client-secret with client-id
+#   2. Patch authbridge-runtime-config: default_policy → passthrough
+#   3. Create/update AgentRuntime CRs with allowedAudiences
+# ---------------------------------------------------------------------------
+if $POST_AGENT_SETUP; then
+  log_info "Running post-agent-setup steps only..."
+
+  # --- ensure client-id in rossoctl-keycloak-client-secret ---
+  _spiffe_client_id="spiffe://${DOMAIN}/sa/rossoctl-keycloak-client"
+  for _ns in $($KUBECTL get ns -l rossoctl-enabled=true -o name 2>/dev/null | sed 's|namespace/||'); do
+    if $KUBECTL get secret rossoctl-keycloak-client-secret -n "$_ns" >/dev/null 2>&1; then
+      _existing_id=$($KUBECTL get secret rossoctl-keycloak-client-secret -n "$_ns" \
+        -o jsonpath='{.data.client-id}' 2>/dev/null || true)
+      if [ -z "$_existing_id" ]; then
+        $KUBECTL patch secret rossoctl-keycloak-client-secret -n "$_ns" \
+          --type merge -p "{\"stringData\":{\"client-id\":\"${_spiffe_client_id}\"}}" >/dev/null 2>&1 \
+          && log_success "Added client-id to rossoctl-keycloak-client-secret in $_ns" \
+          || log_warn "Failed to patch rossoctl-keycloak-client-secret in $_ns"
+      else
+        log_success "client-id already present in rossoctl-keycloak-client-secret in $_ns"
+      fi
+    fi
+  done
+
+  # --- patch authbridge-runtime-config: default_policy → passthrough ---
+  for _ns in rossoctl-system $($KUBECTL get ns -l rossoctl-enabled=true -o name 2>/dev/null | sed 's|namespace/||'); do
+    if ! $KUBECTL get configmap authbridge-runtime-config -n "$_ns" >/dev/null 2>&1; then
+      continue
+    fi
+    _cur=$($KUBECTL get configmap authbridge-runtime-config -n "$_ns" \
+      -o jsonpath='{.data.config\.yaml}' 2>/dev/null || true)
+    [ -z "$_cur" ] && continue
+    if echo "$_cur" | grep -q 'default_policy:.*exchange'; then
+      _patched=$(echo "$_cur" | sed 's/default_policy:.*"exchange"/default_policy: "passthrough"/' \
+        | sed "s/default_policy:.*'exchange'/default_policy: \"passthrough\"/" \
+        | sed 's/default_policy: exchange/default_policy: passthrough/')
+      $KUBECTL create configmap authbridge-runtime-config -n "$_ns" \
+        --from-literal="config.yaml=${_patched}" \
+        --dry-run=client -o yaml | $KUBECTL apply -f - >/dev/null 2>&1 \
+        && log_success "Patched authbridge-runtime-config in $_ns: default_policy → passthrough" \
+        || log_warn "Failed to patch authbridge-runtime-config in $_ns"
+    else
+      log_success "authbridge-runtime-config in $_ns already has passthrough policy"
+    fi
+  done
+
+  # --- create/update AgentRuntime CRs with allowedAudiences ---
+  _kc_audience="${KEYCLOAK_PUBLIC_URL}/realms/${KC_REALM}"
+  for _ns in $($KUBECTL get ns -l rossoctl-enabled=true -o name 2>/dev/null | sed 's|namespace/||'); do
+    _agents=$($KUBECTL get deployments -n "$_ns" -l rossoctl.dev/type=agent \
+      -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null || true)
+    [ -z "$_agents" ] && continue
+    for _agent in $_agents; do
+      _existing=$($KUBECTL get agentruntime "$_agent" -n "$_ns" -o name 2>/dev/null || true)
+      if [ -n "$_existing" ]; then
+        log_info "AgentRuntime $_agent already exists in $_ns — updating allowedAudiences"
+      else
+        log_info "Creating AgentRuntime $_agent in $_ns with allowedAudiences"
+      fi
+      cat <<EOAR | $KUBECTL apply -f - >/dev/null 2>&1 \
+        && log_success "AgentRuntime $_agent in $_ns ready" \
+        || log_warn "Failed to apply AgentRuntime $_agent in $_ns"
+apiVersion: agent.rossoctl.dev/v1alpha1
+kind: AgentRuntime
+metadata:
+  name: ${_agent}
+  namespace: ${_ns}
+spec:
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: ${_agent}
+  type: agent
+  identity:
+    allowedAudiences:
+      - "${_kc_audience}"
+EOAR
+    done
+  done
+
+  # --- ensure rossoctl-operator role on all SPIFFE client service accounts ---
+  _kc_admin_user=$($KUBECTL get secret keycloak-initial-admin -n "$KC_NAMESPACE" \
+    -o jsonpath='{.data.username}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
+  _kc_admin_pass=$($KUBECTL get secret keycloak-initial-admin -n "$KC_NAMESPACE" \
+    -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
+  if [ -n "$_kc_admin_user" ] && [ -n "$_kc_admin_pass" ]; then
+    _kc_internal="http://keycloak-service.${KC_NAMESPACE}.svc:8080"
+    _role="rossoctl-operator"
+    _result=$($KUBECTL run keycloak-spiffe-setup --rm -i --restart=Never \
+      --image=curlimages/curl -n "$KC_NAMESPACE" \
+      -- sh -c "
+        KC_URL='${_kc_internal}'; REALM='${KC_REALM}'; ROLE='${_role}'
+        TOKEN=\$(curl -sf -X POST \"\${KC_URL}/realms/master/protocol/openid-connect/token\" \
+          -d 'client_id=admin-cli' -d 'username=${_kc_admin_user}' -d 'password=${_kc_admin_pass}' \
+          -d 'grant_type=password' | sed -n 's/.*\"access_token\":\"\([^\"]*\)\".*/\1/p')
+        [ -z \"\$TOKEN\" ] && echo 'RESULT:NO_TOKEN' && exit 0
+        ROLE_JSON=\$(curl -sf -H \"Authorization: Bearer \$TOKEN\" \"\${KC_URL}/admin/realms/\${REALM}/roles/\${ROLE}\")
+        ROLE_ID=\$(echo \"\$ROLE_JSON\" | sed -n 's/.*\"id\":\"\([^\"]*\)\".*/\1/p' | head -1)
+        if [ -z \"\$ROLE_ID\" ]; then
+          curl -sf -o /dev/null -X POST -H \"Authorization: Bearer \$TOKEN\" \
+            -H 'Content-Type: application/json' \"\${KC_URL}/admin/realms/\${REALM}/roles\" \
+            -d \"{\\\"name\\\":\\\"\${ROLE}\\\"}\"
+          ROLE_JSON=\$(curl -sf -H \"Authorization: Bearer \$TOKEN\" \"\${KC_URL}/admin/realms/\${REALM}/roles/\${ROLE}\")
+          ROLE_ID=\$(echo \"\$ROLE_JSON\" | sed -n 's/.*\"id\":\"\([^\"]*\)\".*/\1/p' | head -1)
+        fi
+        [ -z \"\$ROLE_ID\" ] && echo 'RESULT:NO_ROLE' && exit 0
+        ALL_CLIENTS=\$(curl -sf -H \"Authorization: Bearer \$TOKEN\" \"\${KC_URL}/admin/realms/\${REALM}/clients?max=200\")
+        echo \"\$ALL_CLIENTS\" | grep -o '\"id\":\"[^\"]*\",\"clientId\":\"spiffe://[^\"]*\"' \
+          | sed 's/\"id\":\"\([^\"]*\)\",\"clientId\":\"\([^\"]*\)\"/\1 \2/' \
+          | while IFS=' ' read -r CID CNAME; do
+              [ -z \"\$CID\" ] && continue
+              curl -sf -o /dev/null -X PUT -H \"Authorization: Bearer \$TOKEN\" \
+                -H 'Content-Type: application/json' \"\${KC_URL}/admin/realms/\${REALM}/clients/\${CID}\" \
+                -d '{\"serviceAccountsEnabled\":true}'
+              SA_UID=\$(curl -sf -H \"Authorization: Bearer \$TOKEN\" \
+                \"\${KC_URL}/admin/realms/\${REALM}/clients/\${CID}/service-account-user\" \
+                | sed -n 's/.*\"id\":\"\([^\"]*\)\".*/\1/p' | head -1)
+              [ -z \"\$SA_UID\" ] && continue
+              curl -sf -o /dev/null -X POST -H \"Authorization: Bearer \$TOKEN\" \
+                -H 'Content-Type: application/json' \
+                \"\${KC_URL}/admin/realms/\${REALM}/users/\${SA_UID}/role-mappings/realm\" \
+                -d \"[{\\\"id\\\":\\\"\${ROLE_ID}\\\",\\\"name\\\":\\\"\${ROLE}\\\"}]\"
+              echo \"OK:\${CNAME}\"
+            done
+        echo 'RESULT:DONE'
+      " 2>/dev/null || echo "RESULT:POD_FAILED")
+    case "$_result" in
+      *RESULT:DONE*) log_success "Assigned ${_role} to all SPIFFE client service accounts" ;;
+      *) log_warn "SPIFFE client role setup returned: $_result" ;;
+    esac
+  else
+    log_warn "Could not read Keycloak admin credentials — skipping SPIFFE role setup"
+  fi
+
+  log_success "Post-agent setup complete"
+  exit 0
+fi
+
+# Read the actual Keycloak admin credentials from the operator-managed secret.
+# The RHBK operator creates keycloak-initial-admin with a random password.
+# The rossoctl chart creates keycloak-admin-secret in agent namespaces for the
+# client-registration sidecar — these must match, otherwise client-registration
+# can't authenticate to the master realm to register per-agent OAuth clients.
+KC_ADMIN_FLAGS=()
+_kc_admin_user=$($KUBECTL get secret keycloak-initial-admin -n "$KC_NAMESPACE" \
+  -o jsonpath='{.data.username}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
+_kc_admin_pass=$($KUBECTL get secret keycloak-initial-admin -n "$KC_NAMESPACE" \
+  -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
+if [ -n "$_kc_admin_user" ] && [ -n "$_kc_admin_pass" ]; then
+  KC_ADMIN_FLAGS+=(--set "keycloak.adminUsername=${_kc_admin_user}")
+  KC_ADMIN_FLAGS+=(--set "keycloak.adminPassword=${_kc_admin_pass}")
+  log_success "Keycloak admin credentials read from keycloak-initial-admin"
+else
+  log_warn "Could not read keycloak-initial-admin — agent client-registration may fail"
+fi
 
 # Build operator image override flags
 OPERATOR_IMAGE_FLAGS=()
@@ -1375,6 +1534,7 @@ run_cmd helm upgrade --install rossoctl "$ROSSOCTL_REPO/charts/rossoctl/" \
   ${ROSSOCTL_UI_FLAGS[@]+"${ROSSOCTL_UI_FLAGS[@]}"} \
   ${OPERATOR_IMAGE_FLAGS[@]+"${OPERATOR_IMAGE_FLAGS[@]}"} \
   ${BUILD_FLAGS[@]+"${BUILD_FLAGS[@]}"} \
+  --set "domain=${DOMAIN}" \
   --set "agentOAuthSecret.spiffePrefix=spiffe://${DOMAIN}/sa" \
   --set uiOAuthSecret.useServiceAccountCA=false \
   --set agentOAuthSecret.useServiceAccountCA=false \
@@ -1382,6 +1542,7 @@ run_cmd helm upgrade --install rossoctl "$ROSSOCTL_REPO/charts/rossoctl/" \
   --set mlflow.auth.enabled=false \
   --set "keycloak.publicUrl=${KEYCLOAK_PUBLIC_URL}" \
   --set "keycloak.realm=${KC_REALM}" \
+  --set "operator-chart.signatureVerification.spireTrustDomain=${DOMAIN}" \
   --set "components.mlflow.enabled=$([ "$SKIP_MLFLOW" = true ] && echo false || echo true)" \
   --set "components.mlflow.routeNamespace=${MLFLOW_NAMESPACE}" \
   --set "operator-chart.mlflow.enable=$([ "$SKIP_MLFLOW" = true ] && echo false || echo true)" \
@@ -1401,6 +1562,251 @@ _wait_keycloak_ready() {
   _wait_deployment_ready keycloak "$KC_NAMESPACE" Keycloak statefulset
 }
 _wait_keycloak_ready
+# ---------------------------------------------------------------------------
+# Post-install: ensure SPIFFE client has service accounts + rossoctl-operator role
+# The agent-oauth-secret job creates the SPIFFE client but older image versions
+# don't enable serviceAccountsEnabled or assign the rossoctl-operator role.
+# This step is idempotent and covers both old and new image versions.
+# ---------------------------------------------------------------------------
+_ensure_spiffe_client_role() {
+  local keycloak_internal="http://keycloak-service.${KC_NAMESPACE}.svc:8080"
+  local role_name="rossoctl-operator"
+
+  log_info "Ensuring all SPIFFE clients have ${role_name} service account role..."
+
+  # Wait for the agent-oauth-secret job to finish creating the shared client
+  local attempts=0
+  while [ $attempts -lt 30 ]; do
+    if $KUBECTL get job rossoctl-agent-oauth-secret-job -n rossoctl-system -o jsonpath='{.status.succeeded}' 2>/dev/null | grep -q 1; then
+      break
+    fi
+    attempts=$((attempts + 1))
+    sleep 10
+  done
+
+  # Run all Keycloak API calls in a single pod.  The pod discovers all
+  # SPIFFE clients in the realm, ensures the role exists, enables
+  # serviceAccountsEnabled on each client, and assigns the role.
+  local result
+  result=$($KUBECTL run keycloak-spiffe-setup --rm -i --restart=Never \
+    --image=curlimages/curl -n "$KC_NAMESPACE" \
+    -- sh -c "
+      KC_URL='${keycloak_internal}'
+      REALM='${KC_REALM}'
+      ROLE='${role_name}'
+
+      # 1. Get admin token
+      TOKEN=\$(curl -sf -X POST \"\${KC_URL}/realms/master/protocol/openid-connect/token\" \
+        -d 'client_id=admin-cli' \
+        -d 'username=${_kc_admin_user}' \
+        -d 'password=${_kc_admin_pass}' \
+        -d 'grant_type=password' | sed -n 's/.*\"access_token\":\"\([^\"]*\)\".*/\1/p')
+      [ -z \"\$TOKEN\" ] && echo 'RESULT:NO_TOKEN' && exit 0
+
+      # 2. Ensure role exists (create if missing)
+      ROLE_JSON=\$(curl -sf -H \"Authorization: Bearer \$TOKEN\" \
+        \"\${KC_URL}/admin/realms/\${REALM}/roles/\${ROLE}\")
+      ROLE_ID=\$(echo \"\$ROLE_JSON\" | sed -n 's/.*\"id\":\"\([^\"]*\)\".*/\1/p' | head -1)
+      if [ -z \"\$ROLE_ID\" ]; then
+        curl -sf -o /dev/null -X POST \
+          -H \"Authorization: Bearer \$TOKEN\" \
+          -H 'Content-Type: application/json' \
+          \"\${KC_URL}/admin/realms/\${REALM}/roles\" \
+          -d \"{\\\"name\\\":\\\"\${ROLE}\\\"}\"
+        ROLE_JSON=\$(curl -sf -H \"Authorization: Bearer \$TOKEN\" \
+          \"\${KC_URL}/admin/realms/\${REALM}/roles/\${ROLE}\")
+        ROLE_ID=\$(echo \"\$ROLE_JSON\" | sed -n 's/.*\"id\":\"\([^\"]*\)\".*/\1/p' | head -1)
+      fi
+      [ -z \"\$ROLE_ID\" ] && echo 'RESULT:NO_ROLE' && exit 0
+
+      # 3. Discover all SPIFFE clients in the realm
+      ALL_CLIENTS=\$(curl -sf -H \"Authorization: Bearer \$TOKEN\" \
+        \"\${KC_URL}/admin/realms/\${REALM}/clients?max=200\")
+      SPIFFE_UUIDS=\$(echo \"\$ALL_CLIENTS\" | grep -o '\"id\":\"[^\"]*\",\"clientId\":\"spiffe://[^\"]*\"' \
+        | sed 's/\"id\":\"\([^\"]*\)\",\"clientId\":\"\([^\"]*\)\"/\1 \2/')
+      [ -z \"\$SPIFFE_UUIDS\" ] && echo 'RESULT:NO_SPIFFE_CLIENTS' && exit 0
+
+      FAIL=0
+      OK=0
+      echo \"\$SPIFFE_UUIDS\" | while IFS=' ' read -r CLIENT_UUID CLIENT_ID; do
+        [ -z \"\$CLIENT_UUID\" ] && continue
+
+        # Enable serviceAccountsEnabled
+        curl -sf -o /dev/null -X PUT -H \"Authorization: Bearer \$TOKEN\" \
+          -H 'Content-Type: application/json' \
+          \"\${KC_URL}/admin/realms/\${REALM}/clients/\${CLIENT_UUID}\" \
+          -d '{\"serviceAccountsEnabled\":true}'
+
+        # Get service account user
+        SA_JSON=\$(curl -sf -H \"Authorization: Bearer \$TOKEN\" \
+          \"\${KC_URL}/admin/realms/\${REALM}/clients/\${CLIENT_UUID}/service-account-user\")
+        SA_USER_ID=\$(echo \"\$SA_JSON\" | sed -n 's/.*\"id\":\"\([^\"]*\)\".*/\1/p' | head -1)
+        if [ -z \"\$SA_USER_ID\" ]; then
+          echo \"WARN:NO_SA_USER:\${CLIENT_ID}\"
+          continue
+        fi
+
+        # Assign role
+        HTTP_CODE=\$(curl -sf -o /dev/null -w '%{http_code}' -X POST \
+          -H \"Authorization: Bearer \$TOKEN\" \
+          -H 'Content-Type: application/json' \
+          \"\${KC_URL}/admin/realms/\${REALM}/users/\${SA_USER_ID}/role-mappings/realm\" \
+          -d \"[{\\\"id\\\":\\\"\${ROLE_ID}\\\",\\\"name\\\":\\\"\${ROLE}\\\"}]\")
+        echo \"OK:\${HTTP_CODE}:\${CLIENT_ID}\"
+      done
+      echo 'RESULT:DONE'
+    " 2>/dev/null || echo "RESULT:POD_FAILED")
+
+  case "$result" in
+    *RESULT:DONE*)
+      log_success "Processed all SPIFFE clients for ${role_name} role" ;;
+    *RESULT:NO_TOKEN*)
+      log_warn "Could not get Keycloak admin token — skipping SPIFFE client role setup" ;;
+    *RESULT:NO_ROLE*)
+      log_warn "Role ${role_name} could not be created — skipping role assignment" ;;
+    *RESULT:NO_SPIFFE_CLIENTS*)
+      log_warn "No SPIFFE clients found in Keycloak — skipping role setup" ;;
+    *)
+      log_warn "SPIFFE client role setup failed — skipping (run manually if needed)" ;;
+  esac
+}
+if ! $DRY_RUN; then
+  _ensure_spiffe_client_role
+fi
+echo ""
+
+# ---------------------------------------------------------------------------
+# Post-install: ensure rossoctl-keycloak-client-secret has client-id key.
+# The v0.6.0 agent-oauth-secret image only writes client-secret to the
+# rossoctl-keycloak-client-secret in agent namespaces.  External consumers
+# (e.g. ai-rolling-demo-gitops manifests) mount both client-id and
+# client-secret from this secret, so we patch in the missing key.
+# ---------------------------------------------------------------------------
+_ensure_client_id_in_secret() {
+  local spiffe_client_id="spiffe://${DOMAIN}/sa/rossoctl-keycloak-client"
+
+  for ns in $($KUBECTL get ns -l rossoctl-enabled=true -o name 2>/dev/null | sed 's|namespace/||'); do
+    if $KUBECTL get secret rossoctl-keycloak-client-secret -n "$ns" >/dev/null 2>&1; then
+      local existing_id
+      existing_id=$($KUBECTL get secret rossoctl-keycloak-client-secret -n "$ns" \
+        -o jsonpath='{.data.client-id}' 2>/dev/null || true)
+      if [ -z "$existing_id" ]; then
+        $KUBECTL patch secret rossoctl-keycloak-client-secret -n "$ns" \
+          --type merge -p "{\"stringData\":{\"client-id\":\"${spiffe_client_id}\"}}" >/dev/null 2>&1 \
+          && log_success "Added client-id to rossoctl-keycloak-client-secret in $ns" \
+          || log_warn "Failed to patch rossoctl-keycloak-client-secret in $ns"
+      fi
+    fi
+  done
+}
+if ! $DRY_RUN; then
+  _ensure_client_id_in_secret
+fi
+echo ""
+
+# ---------------------------------------------------------------------------
+# Post-install: patch authbridge-runtime-config to set outbound passthrough.
+# The operator uses authbridge-runtime-config as the base template when
+# generating per-agent authbridge-config-<agent> configmaps via its mutating
+# webhook.  The Helm chart's template already sets default_policy: passthrough,
+# but on upgrades the existing configmap may still have "exchange".  When the
+# outbound policy is "exchange", the proxy intercepts ALL outbound HTTP from
+# the agent container (including LlamaStack/vLLM calls) and attempts a
+# Keycloak token exchange — which fails for internal services that don't
+# require it.  Patching the runtime-config to "passthrough" ensures new
+# per-agent configmaps generated by the operator use the correct default.
+# ---------------------------------------------------------------------------
+_ensure_outbound_passthrough() {
+  for ns in rossoctl-system $($KUBECTL get ns -l rossoctl-enabled=true -o name 2>/dev/null | sed 's|namespace/||'); do
+    if ! $KUBECTL get configmap authbridge-runtime-config -n "$ns" >/dev/null 2>&1; then
+      continue
+    fi
+
+    local current_yaml
+    current_yaml=$($KUBECTL get configmap authbridge-runtime-config -n "$ns" \
+      -o jsonpath='{.data.config\.yaml}' 2>/dev/null || true)
+    [ -z "$current_yaml" ] && continue
+
+    if echo "$current_yaml" | grep -q 'default_policy:.*exchange'; then
+      local patched_yaml
+      patched_yaml=$(echo "$current_yaml" | sed 's/default_policy:.*"exchange"/default_policy: "passthrough"/' \
+        | sed "s/default_policy:.*'exchange'/default_policy: \"passthrough\"/" \
+        | sed 's/default_policy: exchange/default_policy: passthrough/')
+
+      $KUBECTL create configmap authbridge-runtime-config -n "$ns" \
+        --from-literal="config.yaml=${patched_yaml}" \
+        --dry-run=client -o yaml | $KUBECTL apply -f - >/dev/null 2>&1 \
+        && log_success "Patched authbridge-runtime-config in $ns: default_policy → passthrough" \
+        || log_warn "Failed to patch authbridge-runtime-config in $ns"
+    else
+      log_success "authbridge-runtime-config in $ns already has passthrough policy"
+    fi
+  done
+}
+if ! $DRY_RUN; then
+  _ensure_outbound_passthrough
+fi
+echo ""
+
+# ---------------------------------------------------------------------------
+# Post-install: create AgentRuntime CRs with allowedAudiences.
+# The operator's ClientRegistrationReconciler synthesises per-agent
+# authbridge-config-<agent> ConfigMaps.  By default jwt-validation derives
+# the expected audience from the pod's SPIFFE identity, but when outbound
+# uses passthrough policy the token carries the Keycloak realm URL as its
+# audience — causing an audience mismatch.  Creating an AgentRuntime CR
+# with identity.allowedAudiences tells the operator to inject that audience
+# into the per-agent ConfigMap so jwt-validation accepts it.
+# ---------------------------------------------------------------------------
+_ensure_agent_runtime_audiences() {
+  local kc_audience="${KEYCLOAK_PUBLIC_URL}/realms/${KC_REALM}"
+
+  for ns in $($KUBECTL get ns -l rossoctl-enabled=true -o name 2>/dev/null | sed 's|namespace/||'); do
+    local agents
+    agents=$($KUBECTL get deployments -n "$ns" -l rossoctl.dev/type=agent \
+      -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null || true)
+    [ -z "$agents" ] && continue
+
+    for agent in $agents; do
+      local existing
+      existing=$($KUBECTL get agentruntime "$agent" -n "$ns" -o name 2>/dev/null || true)
+      if [ -n "$existing" ]; then
+        log_info "AgentRuntime $agent already exists in $ns — updating allowedAudiences"
+      else
+        log_info "Creating AgentRuntime $agent in $ns with allowedAudiences"
+      fi
+
+      cat <<EOAR | $KUBECTL apply -f - >/dev/null 2>&1 \
+        && log_success "AgentRuntime $agent in $ns ready" \
+        || log_warn "Failed to apply AgentRuntime $agent in $ns"
+apiVersion: agent.rossoctl.dev/v1alpha1
+kind: AgentRuntime
+metadata:
+  name: ${agent}
+  namespace: ${ns}
+spec:
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: ${agent}
+  type: agent
+  identity:
+    allowedAudiences:
+      - "${kc_audience}"
+EOAR
+    done
+  done
+}
+if ! $DRY_RUN; then
+  _ensure_agent_runtime_audiences
+fi
+echo ""
+
+# Grant otel-collector SA MLflow RBAC in agent namespaces (created by rossoctl chart above)
+if [ "$SKIP_MLFLOW" = true ]; then
+  log_success "Skipping MLflow RBAC grant (--skip-mlflow)"
+else
+  _mlflow_grant_otel_rbac
 
 # OTEL RoleBindings and MLflow experiment creation are now managed by
 # rossoctl-operator's controllers. Wire the OTEL collector endpoint and

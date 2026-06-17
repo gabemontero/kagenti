@@ -375,6 +375,7 @@ class KeycloakSetup:
                     "clientId": client_name,
                     "standardFlowEnabled": True,
                     "directAccessGrantsEnabled": True,
+                    "serviceAccountsEnabled": True,
                     "fullScopeAllowed": True,
                     "enabled": True,
                 }
@@ -384,10 +385,54 @@ class KeycloakSetup:
         except KeycloakPostError:
             typer.echo(f'Client "{client_name}" already exists. Retrieving its ID.')
             client_id = self.keycloak_admin.get_client_id(client_id=client_name)
+            self.keycloak_admin.update_client(
+                client_id, {"serviceAccountsEnabled": True}
+            )
             typer.echo(
                 f'Successfully retrieved ID for existing client "{client_name}".'
             )
             return client_id
+
+    def ensure_realm_role(self, role_name):
+        """Create a realm role if it doesn't already exist."""
+        try:
+            self.keycloak_admin.create_realm_role(
+                payload={
+                    "name": role_name,
+                    "description": f"Rossoctl RBAC role: {role_name}",
+                },
+                skip_exists=False,
+            )
+            typer.echo(f'Created realm role "{role_name}"')
+        except KeycloakPostError as e:
+            if hasattr(e, "response_code") and e.response_code == 409:
+                typer.echo(f'Realm role "{role_name}" already exists')
+            else:
+                typer.secho(
+                    f'Warning: failed to create realm role "{role_name}": {e}',
+                    fg="yellow",
+                )
+
+    def assign_service_account_role(self, client_id, role_name):
+        """Assign a realm role to a client's service account."""
+        try:
+            sa_user = self.keycloak_admin.get_client_service_account_user(client_id)
+            role = self.keycloak_admin.get_realm_role(role_name)
+            if not role:
+                typer.secho(
+                    f'Role "{role_name}" not found, cannot assign to service account',
+                    fg="yellow",
+                )
+                return
+            self.keycloak_admin.assign_realm_roles(
+                user_id=sa_user["id"], roles=[role]
+            )
+            typer.echo(f'Assigned role "{role_name}" to SPIFFE client service account')
+        except Exception as e:
+            typer.secho(
+                f'Warning: could not assign role "{role_name}" to service account: {e}',
+                fg="yellow",
+            )
 
     def get_client_secret(self, client_id):
         return self.keycloak_admin.get_client_secrets(client_id)["value"]
@@ -492,7 +537,18 @@ def setup_keycloak(v1_api: Optional[client.CoreV1Api] = None) -> str:
         rossoctl_keycloak_client_name, spiffe_prefix
     )
 
-    return setup.get_client_secret(rossoctl_keycloak_client_id)
+    service_account_role = get_optional_env(
+        "SERVICE_ACCOUNT_ROLE", "rossoctl-operator"
+    )
+    if service_account_role:
+        setup.ensure_realm_role(service_account_role)
+        setup.assign_service_account_role(
+            rossoctl_keycloak_client_id, service_account_role
+        )
+
+    client_id_string = f"{spiffe_prefix}/{rossoctl_keycloak_client_name}"
+    client_secret = setup.get_client_secret(rossoctl_keycloak_client_id)
+    return client_id_string, client_secret
 
 
 def create_secrets(**kwargs):
@@ -521,9 +577,9 @@ def create_secrets(**kwargs):
         raise typer.Exit(1)
 
     # Setup Keycloak realm, user, and agent client (pass v1_api for secret reading)
-    rossoctl_keycloak_client_secret = setup_keycloak(v1_api)
+    rossoctl_keycloak_client_id, rossoctl_keycloak_client_secret = setup_keycloak(v1_api)
 
-    # Distribute client secret to agent namespaces
+    # Distribute client ID and secret to agent namespaces
     namespaces_str = os.getenv("AGENT_NAMESPACES", "")
     if not namespaces_str:
         typer.echo("No AGENT_NAMESPACES set; skipping secret distribution")
@@ -532,17 +588,18 @@ def create_secrets(**kwargs):
     agent_namespaces = [ns.strip() for ns in namespaces_str.split(",") if ns.strip()]
 
     rossoctl_keycloak_secret_name = "rossoctl-keycloak-client-secret"
+    secret_data = {
+        "client-id": rossoctl_keycloak_client_id,
+        "client-secret": rossoctl_keycloak_client_secret,
+    }
 
     for ns in agent_namespaces:
         try:
             # Check if secret exists
             v1_api.read_namespaced_secret(rossoctl_keycloak_secret_name, ns)
             # Secret exists -> patch its stringData (no base64 required)
-            patch_body = {
-                "stringData": {"client-secret": rossoctl_keycloak_client_secret}
-            }
             v1_api.patch_namespaced_secret(
-                rossoctl_keycloak_secret_name, ns, patch_body
+                rossoctl_keycloak_secret_name, ns, {"stringData": secret_data}
             )
             typer.echo(
                 f"🔄 Patched '{rossoctl_keycloak_secret_name}' in namespace '{ns}'"
@@ -552,7 +609,7 @@ def create_secrets(**kwargs):
                 # Secret not found -> create it using string_data
                 secret_body = client.V1Secret(
                     metadata=client.V1ObjectMeta(name=rossoctl_keycloak_secret_name),
-                    string_data={"client-secret": rossoctl_keycloak_client_secret},
+                    string_data=secret_data,
                 )
                 v1_api.create_namespaced_secret(ns, secret_body)
                 typer.echo(f"Created '{rossoctl_keycloak_secret_name}' in '{ns}'")

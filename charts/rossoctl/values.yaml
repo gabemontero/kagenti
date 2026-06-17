@@ -253,6 +253,7 @@ agentOAuthSecret:
   useServiceAccountCA: false
   spiffePrefix: spiffe://localtest.me/sa
   clientName: rossoctl-keycloak-client
+  serviceAccountRole: rossoctl-operator
 
 # ------------------------------------------------------------------
 #  API OAuth Secret Creator Configuration
