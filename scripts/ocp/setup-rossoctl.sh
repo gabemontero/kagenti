@@ -1430,7 +1430,9 @@ EOAR
     done
   done
 
-  # --- ensure rossoctl-operator role on all SPIFFE client service accounts ---
+  # --- fix rossoctl UI client & ensure rossoctl-operator role on SPIFFE clients ---
+  # The ui-oauth-secret v0.7.0-alpha.3 image creates the rossoctl client with
+  # directAccessGrantsEnabled=false, which can cause 400 errors on login.
   _kc_admin_user=$($KUBECTL get secret keycloak-initial-admin -n "$KC_NAMESPACE" \
     -o jsonpath='{.data.username}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
   _kc_admin_pass=$($KUBECTL get secret keycloak-initial-admin -n "$KC_NAMESPACE" \
@@ -1446,6 +1448,19 @@ EOAR
           -d 'client_id=admin-cli' -d 'username=${_kc_admin_user}' -d 'password=${_kc_admin_pass}' \
           -d 'grant_type=password' | sed -n 's/.*\"access_token\":\"\([^\"]*\)\".*/\1/p')
         [ -z \"\$TOKEN\" ] && echo 'RESULT:NO_TOKEN' && exit 0
+
+        # Fix rossoctl UI client: enable directAccessGrantsEnabled
+        UI_CID=\$(curl -sf -H \"Authorization: Bearer \$TOKEN\" \
+          \"\${KC_URL}/admin/realms/\${REALM}/clients?clientId=rossoctl&max=1\" \
+          | sed -n 's/.*\"id\":\"\([^\"]*\)\".*/\1/p' | head -1)
+        if [ -n \"\$UI_CID\" ]; then
+          curl -sf -o /dev/null -X PUT -H \"Authorization: Bearer \$TOKEN\" \
+            -H 'Content-Type: application/json' \
+            \"\${KC_URL}/admin/realms/\${REALM}/clients/\${UI_CID}\" \
+            -d '{\"clientId\":\"rossoctl\",\"publicClient\":true,\"directAccessGrantsEnabled\":true}' \
+            && echo 'UI_CLIENT:FIXED' || echo 'UI_CLIENT:FAILED'
+        fi
+
         ROLE_JSON=\$(curl -sf -H \"Authorization: Bearer \$TOKEN\" \"\${KC_URL}/admin/realms/\${REALM}/roles/\${ROLE}\")
         ROLE_ID=\$(echo \"\$ROLE_JSON\" | sed -n 's/.*\"id\":\"\([^\"]*\)\".*/\1/p' | head -1)
         if [ -z \"\$ROLE_ID\" ]; then
@@ -1479,6 +1494,10 @@ EOAR
     case "$_result" in
       *RESULT:DONE*) log_success "Assigned ${_role} to all SPIFFE client service accounts" ;;
       *) log_warn "SPIFFE client role setup returned: $_result" ;;
+    esac
+    case "$_result" in
+      *UI_CLIENT:FIXED*) log_success "Enabled directAccessGrantsEnabled on rossoctl UI client" ;;
+      *UI_CLIENT:FAILED*) log_warn "Failed to update rossoctl UI client" ;;
     esac
   else
     log_warn "Could not read Keycloak admin credentials — skipping SPIFFE role setup"
@@ -1603,6 +1622,18 @@ _ensure_spiffe_client_role() {
         -d 'grant_type=password' | sed -n 's/.*\"access_token\":\"\([^\"]*\)\".*/\1/p')
       [ -z \"\$TOKEN\" ] && echo 'RESULT:NO_TOKEN' && exit 0
 
+      # 1b. Fix rossoctl UI client: enable directAccessGrantsEnabled
+      UI_CID=\$(curl -sf -H \"Authorization: Bearer \$TOKEN\" \
+        \"\${KC_URL}/admin/realms/\${REALM}/clients?clientId=rossoctl&max=1\" \
+        | sed -n 's/.*\"id\":\"\([^\"]*\)\".*/\1/p' | head -1)
+      if [ -n \"\$UI_CID\" ]; then
+        curl -sf -o /dev/null -X PUT -H \"Authorization: Bearer \$TOKEN\" \
+          -H 'Content-Type: application/json' \
+          \"\${KC_URL}/admin/realms/\${REALM}/clients/\${UI_CID}\" \
+          -d '{\"clientId\":\"rossoctl\",\"publicClient\":true,\"directAccessGrantsEnabled\":true}' \
+          && echo 'UI_CLIENT:FIXED' || echo 'UI_CLIENT:FAILED'
+      fi
+
       # 2. Ensure role exists (create if missing)
       ROLE_JSON=\$(curl -sf -H \"Authorization: Bearer \$TOKEN\" \
         \"\${KC_URL}/admin/realms/\${REALM}/roles/\${ROLE}\")
@@ -1668,6 +1699,10 @@ _ensure_spiffe_client_role() {
       log_warn "No SPIFFE clients found in Keycloak — skipping role setup" ;;
     *)
       log_warn "SPIFFE client role setup failed — skipping (run manually if needed)" ;;
+  esac
+  case "$result" in
+    *UI_CLIENT:FIXED*) log_success "Enabled directAccessGrantsEnabled on rossoctl UI client" ;;
+    *UI_CLIENT:FAILED*) log_warn "Failed to update rossoctl UI client" ;;
   esac
 }
 if ! $DRY_RUN; then
