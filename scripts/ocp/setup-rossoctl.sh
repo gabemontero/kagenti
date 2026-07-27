@@ -589,7 +589,7 @@ _apply_operand_crs() {
   _wait_for_crd "istios.sailoperator.io" 600 "Sail Operator" || return 1
 
   log_info "Applying operand CRs..."
-  helm get hooks rossoctl-deps -n rossoctl-system 2>/dev/null | python3 -c "
+  helm get hooks rossoctl-deps -n rossoctl-system 2>/dev/null | grep -v '^WARNING:' | python3 -c "
 import sys
 content = sys.stdin.read()
 docs = content.split('---')
@@ -1332,16 +1332,23 @@ fi
 if [ -n "$_op_tmp" ]; then rm -rf "$_op_tmp"; fi
 if [ "$_op_rc" -ne 0 ]; then log_error "Failed to apply rossoctl-operator CRDs"; exit "$_op_rc"; fi
 
-# Detect Keycloak public URL from route (for OIDC redirects in the browser).
-# The internal URL (keycloak-service.KC_NAMESPACE:8080) is NOT reachable from outside the cluster.
-KC_ROUTE=$($KUBECTL get route keycloak -n "$KC_NAMESPACE" -o jsonpath='{.spec.host}' 2>/dev/null || echo "")
+# Wait for the Keycloak route to be created by the RHBK operator.
+# On a fresh cluster the operator was just deployed in Step 3 and needs time to
+# reconcile the Keycloak CR and create the Route.
+log_info "Waiting for Keycloak route..."
+_kc_route_retries=0
+KC_ROUTE=""
+while [ -z "$KC_ROUTE" ] && [ "$_kc_route_retries" -lt 60 ]; do
+  KC_ROUTE=$($KUBECTL get route keycloak -n "$KC_NAMESPACE" -o jsonpath='{.spec.host}' 2>/dev/null || echo "")
+  [ -z "$KC_ROUTE" ] && sleep 5 && _kc_route_retries=$((_kc_route_retries + 1))
+done
 if [ -n "$KC_ROUTE" ]; then
   KEYCLOAK_PUBLIC_URL="https://${KC_ROUTE}"
   log_success "Keycloak public URL: $KEYCLOAK_PUBLIC_URL"
 else
   # Fallback: construct from cluster domain
   KEYCLOAK_PUBLIC_URL="https://keycloak-${KC_NAMESPACE}.${DOMAIN}"
-  log_warn "Keycloak route not found — using constructed URL: $KEYCLOAK_PUBLIC_URL"
+  log_warn "Keycloak route not found after 5m — using constructed URL: $KEYCLOAK_PUBLIC_URL"
 fi
 
 log_info "Keycloak: realm=$KC_REALM namespace=$KC_NAMESPACE"
@@ -1506,6 +1513,20 @@ EOAR
   log_success "Post-agent setup complete"
   exit 0
 fi
+
+# Wait for the keycloak-initial-admin secret before reading credentials.
+# On a fresh cluster the RHBK operator needs to start the Keycloak StatefulSet
+# which generates this secret. Without it, client-registration will fail.
+log_info "Waiting for keycloak-initial-admin secret..."
+_kc_secret_retries=0
+while ! $KUBECTL get secret keycloak-initial-admin -n "$KC_NAMESPACE" >/dev/null 2>&1; do
+  _kc_secret_retries=$((_kc_secret_retries + 1))
+  if [ "$_kc_secret_retries" -ge 60 ]; then
+    log_warn "keycloak-initial-admin not found after 5m — agent client-registration may fail"
+    break
+  fi
+  sleep 5
+done
 
 # Read the actual Keycloak admin credentials from the operator-managed secret.
 # The RHBK operator creates keycloak-initial-admin with a random password.
@@ -1882,6 +1903,7 @@ CACM
       || log_warn "Could not patch operator with CA bundle (--mlflow-ca-file may not be supported yet)"
   fi
 fi
+fi
 echo ""
 
 # ============================================================================
@@ -2158,7 +2180,7 @@ _verify_release() {
     rc=1
   else
     local status
-    status=$(helm status "$release" -n "$ns" -o json 2>/dev/null | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('info',{}).get('status',''), end='')" 2>/dev/null || echo "")
+    status=$(helm status "$release" -n "$ns" -o json 2>/dev/null | grep -v '^WARNING:' | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('info',{}).get('status',''), end='')" 2>/dev/null || echo "")
     if [ "$status" != "deployed" ]; then
       log_error "$release: status is '$status' (expected 'deployed')"
       rc=1
