@@ -331,6 +331,9 @@ authBridge:
             issuer: "{{ .Values.keycloak.publicUrl }}/realms/{{ .Values.keycloak.realm }}"
             keycloak_url: "http://keycloak-service.{{ .Values.keycloak.namespace }}.svc:8080"
             keycloak_realm: {{ .Values.keycloak.realm | quote }}
+            allowed_audiences:
+              - "{{ .Values.keycloak.publicUrl }}/realms/{{ .Values.keycloak.realm }}"
+              - "account"
     outbound:
       plugins:
         - name: token-exchange

@@ -218,7 +218,7 @@ fi
 # semantics), which breaks the install: the rossoctl-deps Gateway API CRDs
 # conflict with cluster-managed Gateway API on OCP 4.20+, and the Kuadrant
 # operator CRDs are not installed. See issue #2072.
-_helm_ver="$(helm version --short 2>/dev/null | sed -E 's/^v?([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
+_helm_ver="$(helm version --short 2>/dev/null | grep -v '^WARNING:' | sed -E 's/^v?([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
 _helm_major="${_helm_ver%%.*}"
 _helm_minor="$(printf '%s' "$_helm_ver" | cut -d. -f2)"
 if ! printf '%s' "$_helm_major" | grep -qE '^[0-9]+$'; then
@@ -229,7 +229,7 @@ elif [ "$_helm_major" -ge 4 ] || { [ "$_helm_major" -eq 3 ] && [ "${_helm_minor:
   log_error "Install a supported version, e.g.: brew install helm@3"
   exit 1
 fi
-log_success "helm found: $(helm version --short)"
+log_success "helm found: $(helm version --short 2>/dev/null | grep -v '^WARNING:')"
 
 # Check python3
 if ! command -v python3 &>/dev/null; then
@@ -1332,23 +1332,17 @@ fi
 if [ -n "$_op_tmp" ]; then rm -rf "$_op_tmp"; fi
 if [ "$_op_rc" -ne 0 ]; then log_error "Failed to apply rossoctl-operator CRDs"; exit "$_op_rc"; fi
 
-# Wait for the Keycloak route to be created by the RHBK operator.
-# On a fresh cluster the operator was just deployed in Step 3 and needs time to
-# reconcile the Keycloak CR and create the Route.
-log_info "Waiting for Keycloak route..."
-_kc_route_retries=0
-KC_ROUTE=""
-while [ -z "$KC_ROUTE" ] && [ "$_kc_route_retries" -lt 60 ]; do
-  KC_ROUTE=$($KUBECTL get route keycloak -n "$KC_NAMESPACE" -o jsonpath='{.spec.host}' 2>/dev/null || echo "")
-  [ -z "$KC_ROUTE" ] && sleep 5 && _kc_route_retries=$((_kc_route_retries + 1))
-done
+# Resolve the Keycloak public URL.  On OCP the Keycloak instance is created by
+# the rossoctl-operator (KeycloakBootstrapRunnable) which hasn't been deployed
+# yet — so the Route won't exist at this point.  Try a quick lookup; if it's
+# not there, construct the URL from the cluster domain (always correct on OCP).
+KC_ROUTE=$($KUBECTL get route keycloak -n "$KC_NAMESPACE" -o jsonpath='{.spec.host}' 2>/dev/null || echo "")
 if [ -n "$KC_ROUTE" ]; then
   KEYCLOAK_PUBLIC_URL="https://${KC_ROUTE}"
   log_success "Keycloak public URL: $KEYCLOAK_PUBLIC_URL"
 else
-  # Fallback: construct from cluster domain
   KEYCLOAK_PUBLIC_URL="https://keycloak-${KC_NAMESPACE}.${DOMAIN}"
-  log_warn "Keycloak route not found after 5m — using constructed URL: $KEYCLOAK_PUBLIC_URL"
+  log_info "Keycloak public URL (constructed): $KEYCLOAK_PUBLIC_URL"
 fi
 
 log_info "Keycloak: realm=$KC_REALM namespace=$KC_NAMESPACE"
@@ -1514,37 +1508,12 @@ EOAR
   exit 0
 fi
 
-# Wait for the keycloak-initial-admin secret before reading credentials.
-# On a fresh cluster the RHBK operator needs to start the Keycloak StatefulSet
-# which generates this secret. Without it, client-registration will fail.
-log_info "Waiting for keycloak-initial-admin secret..."
-_kc_secret_retries=0
-while ! $KUBECTL get secret keycloak-initial-admin -n "$KC_NAMESPACE" >/dev/null 2>&1; do
-  _kc_secret_retries=$((_kc_secret_retries + 1))
-  if [ "$_kc_secret_retries" -ge 60 ]; then
-    log_warn "keycloak-initial-admin not found after 5m — agent client-registration may fail"
-    break
-  fi
-  sleep 5
-done
-
-# Read the actual Keycloak admin credentials from the operator-managed secret.
-# The RHBK operator creates keycloak-initial-admin with a random password.
-# The rossoctl chart creates keycloak-admin-secret in agent namespaces for the
-# client-registration sidecar — these must match, otherwise client-registration
-# can't authenticate to the master realm to register per-agent OAuth clients.
-KC_ADMIN_FLAGS=()
-_kc_admin_user=$($KUBECTL get secret keycloak-initial-admin -n "$KC_NAMESPACE" \
-  -o jsonpath='{.data.username}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
-_kc_admin_pass=$($KUBECTL get secret keycloak-initial-admin -n "$KC_NAMESPACE" \
-  -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
-if [ -n "$_kc_admin_user" ] && [ -n "$_kc_admin_pass" ]; then
-  KC_ADMIN_FLAGS+=(--set "keycloak.adminUsername=${_kc_admin_user}")
-  KC_ADMIN_FLAGS+=(--set "keycloak.adminPassword=${_kc_admin_pass}")
-  log_success "Keycloak admin credentials read from keycloak-initial-admin"
-else
-  log_warn "Could not read keycloak-initial-admin — agent client-registration may fail"
-fi
+# Keycloak admin credentials are read AFTER _wait_keycloak_ready() below.
+# On OCP the rossoctl-operator (KeycloakBootstrapRunnable) creates the Keycloak
+# StatefulSets and the keycloak-initial-admin secret only exists once Keycloak
+# is running — which requires the rossoctl chart to be installed first.
+_kc_admin_user=""
+_kc_admin_pass=""
 
 # Build operator image override flags
 OPERATOR_IMAGE_FLAGS=()
@@ -1566,6 +1535,20 @@ if [ "$WITH_BUILDS" = true ]; then
 fi
 
 run_cmd $KUBECTL create namespace mcp-system --dry-run=client -o yaml | $KUBECTL apply -f -
+
+# Pre-flight: remove cluster-scoped authbridge SCC + ClusterRole left behind by
+# a previous install.  Helm does not delete cluster-scoped resources on uninstall,
+# so a subsequent `helm install` fails with "already exists".
+if ! $DRY_RUN; then
+  for _ab_res in \
+    "clusterrole/system:openshift:scc:rossoctl-authbridge" \
+    "securitycontextconstraints.security.openshift.io/rossoctl-authbridge"; do
+    if $KUBECTL get "$_ab_res" &>/dev/null; then
+      log_warn "Removing stale $_ab_res from previous install"
+      $KUBECTL delete "$_ab_res" --ignore-not-found || true
+    fi
+  done
+fi
 
 run_cmd helm upgrade --install rossoctl "$ROSSOCTL_REPO/charts/rossoctl/" \
   -n rossoctl-system --create-namespace \
@@ -1602,6 +1585,37 @@ _wait_keycloak_ready() {
   _wait_deployment_ready keycloak "$KC_NAMESPACE" Keycloak statefulset
 }
 _wait_keycloak_ready
+
+# Now that Keycloak is running, read the admin credentials.
+# On OCP, keycloak-initial-admin is created by the rossoctl-operator after it
+# deploys the Keycloak StatefulSet.  On Kind, it's a static chart resource.
+log_info "Waiting for keycloak-initial-admin secret..."
+_kc_secret_retries=0
+while ! $KUBECTL get secret keycloak-initial-admin -n "$KC_NAMESPACE" >/dev/null 2>&1; do
+  _kc_secret_retries=$((_kc_secret_retries + 1))
+  if [ "$_kc_secret_retries" -ge 60 ]; then
+    log_warn "keycloak-initial-admin not found after 5m — post-install Keycloak API calls may fail"
+    break
+  fi
+  sleep 5
+done
+_kc_admin_user=$($KUBECTL get secret keycloak-initial-admin -n "$KC_NAMESPACE" \
+  -o jsonpath='{.data.username}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
+_kc_admin_pass=$($KUBECTL get secret keycloak-initial-admin -n "$KC_NAMESPACE" \
+  -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
+if [ -n "$_kc_admin_user" ] && [ -n "$_kc_admin_pass" ]; then
+  log_success "Keycloak admin credentials read from keycloak-initial-admin"
+else
+  log_warn "Could not read keycloak-initial-admin — post-install Keycloak API calls may fail"
+fi
+
+# Re-resolve the Keycloak public URL now that the Route should exist.
+_kc_route_post=$($KUBECTL get route keycloak -n "$KC_NAMESPACE" -o jsonpath='{.spec.host}' 2>/dev/null || echo "")
+if [ -n "$_kc_route_post" ]; then
+  KEYCLOAK_PUBLIC_URL="https://${_kc_route_post}"
+  log_success "Keycloak public URL (from Route): $KEYCLOAK_PUBLIC_URL"
+fi
+
 # ---------------------------------------------------------------------------
 # Post-install: ensure SPIFFE client has service accounts + rossoctl-operator role
 # The agent-oauth-secret job creates the SPIFFE client but older image versions
