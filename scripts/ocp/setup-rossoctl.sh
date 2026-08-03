@@ -1488,6 +1488,12 @@ EOAR
                 -H 'Content-Type: application/json' \
                 \"\${KC_URL}/admin/realms/\${REALM}/users/\${SA_UID}/role-mappings/realm\" \
                 -d \"[{\\\"id\\\":\\\"\${ROLE_ID}\\\",\\\"name\\\":\\\"\${ROLE}\\\"}]\"
+              # Add role to client scope-mappings so it appears in JWT tokens
+              # even when fullScopeAllowed is false
+              curl -sf -o /dev/null -X POST -H \"Authorization: Bearer \$TOKEN\" \
+                -H 'Content-Type: application/json' \
+                \"\${KC_URL}/admin/realms/\${REALM}/clients/\${CID}/scope-mappings/realm\" \
+                -d \"[{\\\"id\\\":\\\"\${ROLE_ID}\\\",\\\"name\\\":\\\"\${ROLE}\\\"}]\"
               echo \"OK:\${CNAME}\"
             done
         echo 'RESULT:DONE'
